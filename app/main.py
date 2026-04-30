@@ -260,48 +260,119 @@ def parse_kma(data) -> dict | None:
         "weekly": weekly, "source": "kma",
     }
 
-# ── 건강 점수 계산 ─────────────────────────────────────────
-def calc_score(soil: dict | None, weather: dict | None, pests: list) -> dict:
-    # 토양 40점
+# ── 작물별 기준값 테이블 ──────────────────────────────────
+# ph: [절대min, 최적min, 최적max, 절대max]
+# temp: [최적min°C, 최적max°C]
+# om: 유기물 적정 최솟값(g/kg), avP: 유효인산 적정 최솟값(mg/kg)
+CROP_CRITERIA = {
+    "rice":        {"ph":[5.0,5.5,7.0,7.5], "temp":[20,30], "om":25, "avP":80},
+    "barley":      {"ph":[5.5,6.0,7.0,7.5], "temp":[8,18],  "om":20, "avP":70},
+    "cabbage":     {"ph":[6.0,6.5,7.5,8.0], "temp":[12,20], "om":30, "avP":100},
+    "radish":      {"ph":[5.5,6.0,7.0,7.5], "temp":[15,22], "om":25, "avP":90},
+    "pepper":      {"ph":[5.5,6.0,7.0,7.5], "temp":[22,28], "om":25, "avP":100},
+    "garlic":      {"ph":[5.5,6.0,7.0,7.5], "temp":[15,22], "om":20, "avP":80},
+    "onion":       {"ph":[5.5,6.0,7.0,7.5], "temp":[15,25], "om":20, "avP":80},
+    "potato":      {"ph":[5.0,5.5,6.5,7.0], "temp":[15,22], "om":25, "avP":90},
+    "sweetpotato": {"ph":[5.0,5.5,6.5,7.0], "temp":[22,30], "om":15, "avP":70},
+    "apple":       {"ph":[6.0,6.5,7.0,7.5], "temp":[15,25], "om":30, "avP":100},
+    "pear":        {"ph":[5.5,6.0,7.0,7.5], "temp":[15,25], "om":25, "avP":90},
+    "grape":       {"ph":[6.0,6.5,7.0,7.5], "temp":[20,28], "om":25, "avP":90},
+    "strawberry":  {"ph":[5.5,6.0,6.5,7.0], "temp":[18,25], "om":25, "avP":80},
+    "watermelon":  {"ph":[5.5,6.0,7.0,7.5], "temp":[22,30], "om":20, "avP":80},
+    "soybean":     {"ph":[6.0,6.5,7.0,7.5], "temp":[20,28], "om":20, "avP":70},
+    # 지목 코드 기반 자동 매핑용 (crop_code 앞자리)
+    "01": "rice", "02": "apple", "04": "cabbage", "08": "strawberry", "09": "soybean",
+}
+
+# 작물 기준값 조회 (crop_key 또는 crop_code로)
+def get_crop_criteria(crop_key: str) -> dict:
+    # crop_code(예: "01") → crop_key(예: "rice") 변환
+    if crop_key in CROP_CRITERIA and isinstance(CROP_CRITERIA[crop_key], str):
+        crop_key = CROP_CRITERIA[crop_key]
+    return CROP_CRITERIA.get(crop_key, CROP_CRITERIA["rice"])
+
+# ── 건강 점수 계산 (작물별 기준값 적용) ───────────────────
+def calc_score(soil: dict | None, weather: dict | None, pests: list,
+               crop_key: str = "rice") -> dict:
+    cr = get_crop_criteria(crop_key)
+    ph_min, ph_opt_min, ph_opt_max, ph_max = cr["ph"]
+    t_opt_min, t_opt_max = cr["temp"]
+
+    # ── 토양 점수 (40점): 작물별 최적 pH 범위 기준 ──
     if soil:
         ph   = float(soil.get("ph") or soil.get("soilPh") or 6.5)
         om   = float(soil.get("om") or soil.get("soilOm") or 25)
         av_p = float(soil.get("avP") or soil.get("soilAvailPhosphate") or 100)
-        ps   = 40 if 6.0<=ph<=7.0 else 30 if 5.5<=ph<6.0 or 7.0<ph<=7.5 else 15
-        ps  += 3 if om>=30 else (-3 if om<20 else 0)
-        ps  += 2 if 80<=av_p<=200 else -2
-        soil_score = max(0, min(40, round(ps)))
-        soil_out   = {"ph":ph,"om":om,"avP":av_p,"source":"api"}
+
+        # pH 점수
+        if ph_opt_min <= ph <= ph_opt_max:
+            ph_score = 40
+        elif ph_min <= ph < ph_opt_min:
+            ph_score = round(40 - (ph_opt_min - ph) / (ph_opt_min - ph_min) * 20)
+        elif ph_opt_max < ph <= ph_max:
+            ph_score = round(40 - (ph - ph_opt_max) / (ph_max - ph_opt_max) * 20)
+        else:
+            ph_score = 8  # 적정 범위 완전 벗어남
+
+        # 유기물·인산 보정
+        om_bonus  = 3 if om >= cr["om"] else (0 if om >= cr["om"] * 0.7 else -4)
+        avp_bonus = 2 if av_p >= cr["avP"] else (0 if av_p >= cr["avP"] * 0.7 else -3)
+        soil_score = max(0, min(40, round(ph_score + om_bonus + avp_bonus)))
+        soil_out   = {
+            "ph": ph, "om": om, "avP": av_p, "source": "api",
+            "phOptMin": ph_opt_min, "phOptMax": ph_opt_max,
+        }
     else:
         soil_score = 26
-        soil_out   = {"source":"fallback","note":"토양검정 이력 없음 — 지역 평균 적용"}
+        soil_out   = {
+            "source": "fallback", "note": "토양검정 이력 없음 — 지역 평균 적용",
+            "phOptMin": ph_opt_min, "phOptMax": ph_opt_max,
+        }
 
-    # 기상 30점
+    # ── 기상 점수 (30점): 작물별 생육 최적 온도 기준 ──
     if weather:
-        t  = weather["avgTemp"]
-        ws = 30 if 12<=t<=26 else 22 if 8<=t<12 or 26<t<=30 else 12
-        ws -= 8 if weather["sumRn"]>150 else (4 if weather["sumRn"]>80 else 0)
-        ws -= 4 if weather["avgHm"]>85 else 0
-        weather_score = max(0, min(30, round(ws)))
-        weather_out   = {**weather, "source": weather.get("source","api")}
+        t = float(weather.get("avgTemp", 17))
+        if t_opt_min <= t <= t_opt_max:
+            t_score = 30
+        elif t_opt_min - 8 <= t < t_opt_min:
+            t_score = round(30 - (t_opt_min - t) / 8 * 16)
+        elif t_opt_max < t <= t_opt_max + 8:
+            t_score = round(30 - (t - t_opt_max) / 8 * 16)
+        else:
+            t_score = 8
+
+        t_score -= 8 if weather.get("sumRn", 0) > 150 else (4 if weather.get("sumRn", 0) > 80 else 0)
+        t_score -= 4 if weather.get("avgHm", 0) > 85 else 0
+        weather_score = max(0, min(30, round(t_score)))
+        weather_out   = {
+            **weather,
+            "source":   weather.get("source", "api"),
+            "tOptMin":  t_opt_min,
+            "tOptMax":  t_opt_max,
+        }
     else:
         weather_score = 20
-        weather_out   = {"source":"fallback"}
+        weather_out   = {
+            "source": "fallback",
+            "tOptMin": t_opt_min, "tOptMax": t_opt_max,
+        }
 
-    # 병해충 30점
-    high = sum(1 for p in pests if p.get("risk")=="high")
-    mid  = sum(1 for p in pests if p.get("risk")=="mid")
-    pest_score = max(0, 30 - high*8 - mid*4)
+    # ── 병해충 점수 (30점) ──
+    high = sum(1 for p in pests if p.get("risk") == "high")
+    mid  = sum(1 for p in pests if p.get("risk") == "mid")
+    pest_score = max(0, 30 - high * 8 - mid * 4)
 
     total = soil_score + weather_score + pest_score
     return {
         "total":         total,
-        "grade":         "좋음" if total>=70 else "보통" if total>=40 else "나쁨",
+        "grade":         "좋음" if total >= 70 else "보통" if total >= 40 else "나쁨",
         "soil_score":    soil_score,
         "weather_score": weather_score,
         "pest_score":    pest_score,
         "soil":          soil_out,
         "weather":       weather_out,
+        "crop_key":      crop_key,
+        "criteria":      {"ph": cr["ph"], "temp": cr["temp"], "om": cr["om"], "avP": cr["avP"]},
     }
 
 # ════════════════════════════════════════════════════════
@@ -342,13 +413,31 @@ async def health():
 @app.get("/api/farmland/{pnu}/health")
 async def get_health(
     pnu: str,
-    crop_code: Optional[str] = Query(None),
+    crop_code: Optional[str] = Query(None),   # 팜맵 병해충용 코드 (01, 02 등)
+    crop_key:  Optional[str] = Query(None),   # 작물 키 (rice, apple 등) — 점수 기준
 ):
     if not pnu.isdigit() or len(pnu) != 19:
         raise HTTPException(400, "PNU는 19자리 숫자입니다.")
 
-    info   = pnu_to_info(pnu)
-    crop   = info["crop"] if not crop_code else {"code": crop_code}
+    info = pnu_to_info(pnu)
+
+    # 작물 정보 결정
+    # crop_key 우선, auto/없으면 지목 기반 자동
+    JIMOK_AUTO_MAP = {1:"rice", 2:"cabbage", 3:"apple", 4:"strawberry", 5:"soybean"}
+    jimok_cd  = int(pnu[15:17]) if len(pnu) >= 17 else 1
+    auto_key  = JIMOK_AUTO_MAP.get(jimok_cd, "rice")
+
+    if not crop_key or crop_key == "auto":
+        resolved_crop_key = auto_key
+    elif crop_key in CROP_CRITERIA and isinstance(CROP_CRITERIA[crop_key], dict):
+        resolved_crop_key = crop_key
+    else:
+        resolved_crop_key = auto_key
+
+    # 병해충 API용 crop_code 결정
+    cr = get_crop_criteria(resolved_crop_key)
+    api_crop_code = crop_code or info["crop"]["code"]
+
     nx, ny = latlng_to_grid(info["lat"], info["lng"])
     bd, bt = get_base_datetime()
 
@@ -360,8 +449,8 @@ async def get_health(
         ),
         call_farmmap(
             "getFarmmapPestService/getAreaBasedPestInfo",
-            {"pnu": pnu, "cropCode": crop["code"]},
-            f"pest:{pnu}:{crop['code']}", TTL["pest"],
+            {"pnu": pnu, "cropCode": api_crop_code},
+            f"pest:{pnu}:{api_crop_code}", TTL["pest"],
         ),
         call_kma(nx, ny, bd, bt),
         return_exceptions=True,
@@ -377,25 +466,27 @@ async def get_health(
         rl = int(p.get("riskLevel") or p.get("pestRisk") or 2)
         pests.append({**p, "risk": "high" if rl>=3 else "mid" if rl==2 else "low"})
 
-    score = calc_score(soil, weather, pests)
+    # 작물별 기준값으로 점수 계산
+    score = calc_score(soil, weather, pests, crop_key=resolved_crop_key)
 
     return {
         "success": True,
         "pnu":     pnu,
         "info":    {
-            "sido":    info["sido"],
-            "jimok":   info["jimok"],
-            "crop":    info["crop"]["name"],
-            "lat":     info["lat"],
-            "lng":     info["lng"],
-            "grid":    {"nx": nx, "ny": ny},
+            "sido":     info["sido"],
+            "jimok":    info["jimok"],
+            "crop":     info["crop"]["name"],
+            "crop_key": resolved_crop_key,
+            "lat":      info["lat"],
+            "lng":      info["lng"],
+            "grid":     {"nx": nx, "ny": ny},
         },
         "score":   score,
         "pest":    pests[:5],
         "sources": {
-            "soil":    "api"      if soil    else "fallback",
-            "weather": "kma"      if weather else "fallback",
-            "pest":    "api"      if pest_items else "fallback",
+            "soil":    "api" if soil        else "fallback",
+            "weather": "kma" if weather     else "fallback",
+            "pest":    "api" if pest_items  else "fallback",
         },
     }
 
