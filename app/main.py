@@ -32,6 +32,17 @@ TTL = {
 
 FARMMAP_BASE = "http://apis.data.go.kr/B552895/rest/farmmap"
 KMA_BASE     = "http://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
+NCPMS_BASE   = "http://apis.data.go.kr/1390804/NcpmsService2/NcpmsService2"
+
+# 작물 key → NCPMS 작물 코드 매핑
+NCPMS_CROP_CODE = {
+    "rice":"0100","barley":"0102","soybean":"0103",
+    "cabbage":"0201","radish":"0202","pepper":"0203",
+    "garlic":"0204","onion":"0205","potato":"0206",
+    "sweetpotato":"0207","watermelon":"0208",
+    "apple":"0301","pear":"0302","grape":"0303",
+    "strawberry":"0401",
+}
 
 # ── 인메모리 캐시 ──────────────────────────────────────────
 _cache: dict = {}
@@ -466,6 +477,11 @@ async def get_health(
         rl = int(p.get("riskLevel") or p.get("pestRisk") or 2)
         pests.append({**p, "risk": "high" if rl>=3 else "mid" if rl==2 else "low"})
 
+    # 팜맵 병해충 없으면 NCPMS fallback
+    pest_source = "farmmap" if pests else "ncpms"
+    if not pests:
+        pests = await call_ncpms(resolved_crop_key)
+
     # 작물별 기준값으로 점수 계산
     score = calc_score(soil, weather, pests, crop_key=resolved_crop_key)
 
@@ -484,9 +500,9 @@ async def get_health(
         "score":   score,
         "pest":    pests[:5],
         "sources": {
-            "soil":    "api" if soil        else "fallback",
-            "weather": "kma" if weather     else "fallback",
-            "pest":    "api" if pest_items  else "fallback",
+            "soil":    "api"     if soil       else "fallback",
+            "weather": "kma"     if weather    else "fallback",
+            "pest":    pest_source,
         },
     }
 
@@ -510,11 +526,62 @@ async def get_weather(pnu: str = Query(...)):
     result = parse_kma(data)
     return {"success": True, "weather": result, "grid": {"nx":nx,"ny":ny}}
 
+# ── NCPMS 작물 병해충 정보 호출 ──────────────────────────────
+async def call_ncpms(crop_key: str) -> list:
+    """팜맵 병해충 데이터 없을 때 fallback — 작물별 병해충 정보 백과사전"""
+    ncpms_code = NCPMS_CROP_CODE.get(crop_key)
+    if not ncpms_code or not API_KEY:
+        return []
+
+    cache_key = f"ncpms:{crop_key}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        params = {
+            "serviceKey": API_KEY,
+            "serviceCode": "SVC03",       # 병해충 검색 서비스
+            "cropCode": ncpms_code,
+            "numOfRows": 10,
+            "pageNo": 1,
+            "dataType": "json",
+        }
+        async with httpx.AsyncClient(timeout=8.0) as c:
+            r = await c.get(f"{NCPMS_BASE}/getCropsInfo", params=params)
+            if not r.ok:
+                return []
+            data = r.json()
+
+        items = []
+        raw = data.get("response", {}).get("body", {}).get("items", {})
+        item_list = raw.get("item", []) if isinstance(raw, dict) else []
+        if isinstance(item_list, dict):
+            item_list = [item_list]
+
+        for it in item_list[:5]:
+            items.append({
+                "name":      it.get("insectKorName") or it.get("pestName") or "병해충",
+                "cropNm":    it.get("cropName", ""),
+                "risk":      "mid",   # NCPMS는 위험도 없음 → 기본 경계
+                "action":    it.get("preventMethod") or it.get("symptom") or "전문가 상담 권장",
+                "source":    "ncpms",
+                "desc":      it.get("symptom", ""),
+            })
+
+        cache_set(cache_key, items, 86400)  # 1일 캐시
+        return items
+    except Exception:
+        return []
+
 # ── 병해충만 조회 ──────────────────────────────────────────
 @app.get("/api/pest")
-async def get_pest(pnu: str = Query(...), crop_code: Optional[str] = Query(None)):
+async def get_pest(pnu: str = Query(...), crop_code: Optional[str] = Query(None), crop_key: Optional[str] = Query(None)):
     info = pnu_to_info(pnu)
     code = crop_code or info["crop"]["code"]
+    resolved_key = crop_key if crop_key and crop_key != "auto" else info["crop"].get("key","rice")
+
+    # 팜맵 병해충 시도
     data = await call_farmmap(
         "getFarmmapPestService/getAreaBasedPestInfo",
         {"pnu": pnu, "cropCode": code},
@@ -524,7 +591,14 @@ async def get_pest(pnu: str = Query(...), crop_code: Optional[str] = Query(None)
     for p in items:
         rl = int(p.get("riskLevel") or 2)
         p["risk"] = "high" if rl>=3 else "mid" if rl==2 else "low"
-    return {"success": True, "count": len(items), "items": items}
+
+    # 팜맵 데이터 없으면 NCPMS fallback
+    source = "farmmap"
+    if not items:
+        items = await call_ncpms(resolved_key)
+        source = "ncpms"
+
+    return {"success": True, "count": len(items), "items": items, "source": source}
 
 # ── 캐시 초기화 ────────────────────────────────────────────
 @app.delete("/admin/cache")
